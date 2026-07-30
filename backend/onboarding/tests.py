@@ -1,5 +1,5 @@
 """
-Tests for onboarding wizard - Phases 1-5 acceptance criteria.
+Tests for onboarding wizard - Phases 1-6 acceptance criteria.
 """
 import pytest
 from rest_framework.test import APIClient
@@ -388,3 +388,193 @@ class TestResumeFlow:
         data = response.json()
 
         assert data['is_live'] is True
+
+
+# =============================================================================
+# Phase 6: Integration Tests - Full Flows
+# =============================================================================
+
+@pytest.mark.django_db
+class TestFullFlows:
+    """TICKET-022: End-to-end flow tests"""
+
+    def test_complete_flow_valid_credentials(self, client):
+        """Full happy path: create → details → validate (valid) → go_live"""
+        # Step 1: Create session
+        response = client.post('/api/sessions/')
+        assert response.status_code == 201
+        session_id = response.json()['id']
+
+        # Step 2: Submit details
+        response = client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'submit_details',
+            'payload': {'companyName': 'Acme Corp', 'accountId': 'valid-123', 'apiKey': 'key-valid'}
+        }, format='json')
+        assert response.status_code == 201
+        assert response.json()['new_state']['current_step'] == 2
+
+        # Step 3: Validate credentials
+        response = client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'validate'
+        }, format='json')
+        assert response.status_code == 201
+        new_state = response.json()['new_state']
+        assert new_state['current_step'] == 3
+        assert new_state['validation_status'] == 'valid'
+        assert len(new_state['validation_items']) == 3
+
+        # Step 4: Go live
+        response = client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'go_live'
+        }, format='json')
+        assert response.status_code == 201
+        assert response.json()['new_state']['is_live'] is True
+
+        # Verify final state
+        response = client.get(f'/api/sessions/{session_id}/')
+        final = response.json()
+        assert final['is_live'] is True
+        assert final['company_name'] == 'Acme Corp'
+        assert final['validation_status'] == 'valid'
+
+        # Verify audit trail
+        transitions = Transition.objects.filter(session_id=session_id).order_by('created_at')
+        assert transitions.count() == 3
+        assert [t.action for t in transitions] == ['submit_details', 'validate', 'go_live']
+
+    def test_partial_flow_with_warnings(self, client):
+        """Partial validation flow: validate with warnings → go_live"""
+        # Create and submit details
+        response = client.post('/api/sessions/')
+        session_id = response.json()['id']
+
+        client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'submit_details',
+            'payload': {'companyName': 'Partial Co', 'accountId': 'partial-456', 'apiKey': 'key-partial'}
+        }, format='json')
+
+        # Validate - gets partial status with warnings
+        response = client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'validate'
+        }, format='json')
+        new_state = response.json()['new_state']
+        assert new_state['validation_status'] == 'partial'
+        assert new_state['validation_warnings'] is not None
+        assert len(new_state['validation_warnings']) > 0
+        assert new_state['current_step'] == 3  # Still advances
+
+        # Can still go live with partial validation
+        response = client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'go_live'
+        }, format='json')
+        assert response.status_code == 201
+        assert response.json()['new_state']['is_live'] is True
+
+    def test_failure_recovery_invalid_then_valid(self, client):
+        """Recovery flow: invalid credentials → fix → retry with valid"""
+        # Create and submit with invalid credentials
+        response = client.post('/api/sessions/')
+        session_id = response.json()['id']
+
+        client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'submit_details',
+            'payload': {'companyName': 'Fix Me', 'accountId': 'invalid-789', 'apiKey': 'key-invalid'}
+        }, format='json')
+
+        # First validation fails
+        response = client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'validate'
+        }, format='json')
+        new_state = response.json()['new_state']
+        assert new_state['validation_status'] == 'invalid'
+        assert new_state['current_step'] == 2  # Stays at step 2
+
+        # Update credentials directly in DB (simulating user going back)
+        session = OnboardingSession.objects.get(pk=session_id)
+        session.account_id = 'valid-123'
+        session.api_key = 'key-valid'
+        session.save()
+
+        # Retry validation - now succeeds
+        response = client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'validate'
+        }, format='json')
+        new_state = response.json()['new_state']
+        assert new_state['validation_status'] == 'valid'
+        assert new_state['current_step'] == 3
+
+        # Can complete flow
+        response = client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'go_live'
+        }, format='json')
+        assert response.status_code == 201
+
+    def test_unavailable_then_retry_succeeds(self, client):
+        """Recovery flow: provider unavailable → retry → success"""
+        # Create and submit with unavailable credentials
+        response = client.post('/api/sessions/')
+        session_id = response.json()['id']
+
+        client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'submit_details',
+            'payload': {'companyName': 'Retry Co', 'accountId': 'unavail-000', 'apiKey': 'key-unavail'}
+        }, format='json')
+
+        # First validation - provider unavailable
+        response = client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'validate'
+        }, format='json')
+        new_state = response.json()['new_state']
+        assert new_state['validation_status'] == 'unavailable'
+        assert new_state['current_step'] == 2  # Stays at step 2
+
+        # Update to valid credentials
+        session = OnboardingSession.objects.get(pk=session_id)
+        session.account_id = 'valid-123'
+        session.api_key = 'key-valid'
+        session.save()
+
+        # Retry - now works
+        response = client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'validate'
+        }, format='json')
+        new_state = response.json()['new_state']
+        assert new_state['validation_status'] == 'valid'
+        assert new_state['current_step'] == 3
+
+    def test_database_state_correct_throughout_flow(self, client):
+        """Verify database state is correct at each step of flow."""
+        response = client.post('/api/sessions/')
+        session_id = response.json()['id']
+
+        # Check initial state
+        session = OnboardingSession.objects.get(pk=session_id)
+        assert session.current_step == 1
+        assert session.company_name is None
+        assert session.is_live is False
+
+        # After submit_details
+        client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'submit_details',
+            'payload': {'companyName': 'DB Test', 'accountId': 'valid-123', 'apiKey': 'key-valid'}
+        }, format='json')
+        session.refresh_from_db()
+        assert session.current_step == 2
+        assert session.company_name == 'DB Test'
+        assert session.account_id == 'valid-123'
+
+        # After validate
+        client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'validate'
+        }, format='json')
+        session.refresh_from_db()
+        assert session.current_step == 3
+        assert session.validation_status == 'valid'
+        assert session.validation_items is not None
+
+        # After go_live
+        client.post(f'/api/sessions/{session_id}/transitions/', {
+            'action': 'go_live'
+        }, format='json')
+        session.refresh_from_db()
+        assert session.is_live is True
