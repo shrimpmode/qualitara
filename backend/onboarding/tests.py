@@ -1,5 +1,5 @@
 """
-Tests for onboarding wizard - Phases 1-4 acceptance criteria.
+Tests for onboarding wizard - Phases 1-5 acceptance criteria.
 """
 import pytest
 from rest_framework.test import APIClient
@@ -233,7 +233,7 @@ class TestGoLive:
 
 @pytest.mark.django_db
 class TestIdempotency:
-    """TICKET-007: Idempotency key handling"""
+    """TICKET-007, TICKET-020: Idempotency key handling"""
 
     def test_duplicate_idempotency_key_returns_same_result(self, client, session):
         payload = {
@@ -247,3 +247,144 @@ class TestIdempotency:
 
         assert response1.json()['id'] == response2.json()['id']
         assert Transition.objects.filter(idempotency_key='unique-key-123').count() == 1
+
+    def test_submit_details_twice_without_key_returns_400(self, client, session):
+        """Second submit_details fails because session is now at step 2."""
+        payload = {
+            'action': 'submit_details',
+            'payload': {'companyName': 'Acme', 'accountId': 'a', 'apiKey': 'k'}
+        }
+
+        response1 = client.post(f"/api/sessions/{session['id']}/transitions/", payload, format='json')
+        assert response1.status_code == 201
+
+        response2 = client.post(f"/api/sessions/{session['id']}/transitions/", payload, format='json')
+        assert response2.status_code == 400
+
+    def test_validate_twice_creates_audit_trail(self, client, session):
+        """Multiple validate calls create separate transition records."""
+        # Setup: get to step 2 with invalid credentials (stays at step 2)
+        client.post(f"/api/sessions/{session['id']}/transitions/", {
+            'action': 'submit_details',
+            'payload': {'companyName': 'Co', 'accountId': 'invalid-789', 'apiKey': 'key-invalid'}
+        }, format='json')
+
+        # First validate - fails, stays at step 2
+        response1 = client.post(f"/api/sessions/{session['id']}/transitions/", {
+            'action': 'validate'
+        }, format='json')
+        assert response1.status_code == 201
+
+        # Second validate - also fails, creates new transition
+        response2 = client.post(f"/api/sessions/{session['id']}/transitions/", {
+            'action': 'validate'
+        }, format='json')
+        assert response2.status_code == 201
+
+        # Two separate transition records exist
+        validate_transitions = Transition.objects.filter(
+            session_id=session['id'],
+            action='validate'
+        )
+        assert validate_transitions.count() == 2
+        assert response1.json()['id'] != response2.json()['id']
+
+    def test_idempotency_key_ignores_payload_differences(self, client, session):
+        """Same idempotency key returns cached result even with different payload."""
+        response1 = client.post(f"/api/sessions/{session['id']}/transitions/", {
+            'action': 'submit_details',
+            'payload': {'companyName': 'Original', 'accountId': 'a', 'apiKey': 'k'},
+            'idempotency_key': 'same-key'
+        }, format='json')
+
+        response2 = client.post(f"/api/sessions/{session['id']}/transitions/", {
+            'action': 'submit_details',
+            'payload': {'companyName': 'Different', 'accountId': 'b', 'apiKey': 'x'},
+            'idempotency_key': 'same-key'
+        }, format='json')
+
+        # Returns cached transition, ignoring new payload
+        assert response1.json()['id'] == response2.json()['id']
+        assert response2.json()['payload']['companyName'] == 'Original'
+
+
+# =============================================================================
+# Phase 5: Resume Flow
+# =============================================================================
+
+@pytest.mark.django_db
+class TestResumeFlow:
+    """TICKET-018: Session state supports resume after server restart"""
+
+    def test_session_returns_all_fields_at_step1(self, client, session):
+        """Fresh session has all expected fields."""
+        response = client.get(f"/api/sessions/{session['id']}/")
+        data = response.json()
+
+        expected_fields = [
+            'id', 'current_step', 'company_name', 'account_id',
+            'validation_status', 'validation_items', 'validation_warnings',
+            'validation_error', 'is_live', 'created_at', 'updated_at'
+        ]
+        for field in expected_fields:
+            assert field in data, f"Missing field: {field}"
+
+    def test_session_returns_validation_items_at_step3(self, client, session_at_step3):
+        """Validated session includes items in response."""
+        response = client.get(f"/api/sessions/{session_at_step3['id']}/")
+        data = response.json()
+
+        assert data['validation_status'] == 'valid'
+        assert data['validation_items'] is not None
+        assert len(data['validation_items']) > 0
+
+    def test_session_returns_warnings_for_partial(self, client, session):
+        """Partial validation includes warnings in response."""
+        client.post(f"/api/sessions/{session['id']}/transitions/", {
+            'action': 'submit_details',
+            'payload': {'companyName': 'Co', 'accountId': 'partial-456', 'apiKey': 'key-partial'}
+        }, format='json')
+        client.post(f"/api/sessions/{session['id']}/transitions/", {
+            'action': 'validate'
+        }, format='json')
+
+        response = client.get(f"/api/sessions/{session['id']}/")
+        data = response.json()
+
+        assert data['validation_status'] == 'partial'
+        assert data['validation_warnings'] is not None
+        assert len(data['validation_warnings']) > 0
+
+    def test_session_state_persists_after_reload(self, client, session):
+        """Session state is fully retrievable (simulates server restart)."""
+        # Advance to step 3
+        client.post(f"/api/sessions/{session['id']}/transitions/", {
+            'action': 'submit_details',
+            'payload': {'companyName': 'Persist Co', 'accountId': 'valid-123', 'apiKey': 'key-valid'}
+        }, format='json')
+        client.post(f"/api/sessions/{session['id']}/transitions/", {
+            'action': 'validate'
+        }, format='json')
+
+        # Simulate "server restart" by creating new client
+        new_client = APIClient()
+        response = new_client.get(f"/api/sessions/{session['id']}/")
+        data = response.json()
+
+        # All state preserved
+        assert data['company_name'] == 'Persist Co'
+        assert data['current_step'] == 3
+        assert data['validation_status'] == 'valid'
+        assert data['is_live'] is False
+
+    def test_live_session_state_persists(self, client, session_at_step3):
+        """Live session state is retrievable."""
+        client.post(f"/api/sessions/{session_at_step3['id']}/transitions/", {
+            'action': 'go_live'
+        }, format='json')
+
+        new_client = APIClient()
+        response = new_client.get(f"/api/sessions/{session_at_step3['id']}/")
+        data = response.json()
+
+        assert data['is_live'] is True
