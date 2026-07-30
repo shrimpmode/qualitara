@@ -12,7 +12,7 @@ interface OnboardingContextType {
   clearError: () => void
 }
 
-const OnboardingContext = createContext<OnboardingContextType | null>(null)
+export const OnboardingContext = createContext<OnboardingContextType | null>(null)
 
 export function OnboardingProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<OnboardingSession | null>(null)
